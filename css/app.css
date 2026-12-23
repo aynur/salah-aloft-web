@@ -242,3 +242,13 @@ button, input, select { font: inherit; color: inherit; }
   .summary .route { font-size: var(--step-2); }
   .clock .t { font-size: var(--step-1); }
 }
+
+/* connecting flights */
+.clocks.three { grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+.clocks.three .clock .t { font-size: var(--step-0); white-space: nowrap; }
+.chart .layover { fill: var(--ink); fill-opacity: 0.07; }
+.leg { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line); }
+.leg-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.leg-head h3 { margin: 0; font-size: var(--step-0); }
+.leg-head .via { color: var(--muted); font-size: var(--step--1); }
+.link-btn { border: 0; background: none; color: var(--accent); font: inherit; font-size: var(--step--1); cursor: pointer; padding: 4px 0; }

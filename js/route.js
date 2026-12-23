@@ -90,5 +90,41 @@ export function makeFlight({ from, to, depart, arrive, cruiseM = 11000, climbMin
   };
 }
 
+/**
+ * A journey of one or more flights, built from makeFlight tracks in time order.
+ * Between two flights the aircraft (well, the passenger) is on the ground at the
+ * connecting airport. `at(ms)` also says which part of the journey it is in:
+ * `leg` is the index of the flight in the air, or `layover` the index of the
+ * connection (between leg i and i+1).
+ */
+export function makeJourney(flights) {
+  const legs = flights;
+  const first = legs[0];
+  const last = legs[legs.length - 1];
+  return {
+    legs,
+    from: first.from,
+    to: last.to,
+    depart: first.depart,
+    arrive: last.arrive,
+    cruiseM: first.cruiseM,
+    distanceKm: legs.reduce((sum, l) => sum + l.distanceKm, 0),
+    airMs: legs.reduce((sum, l) => sum + (l.arrive - l.depart), 0),
+    at(ms) {
+      if (ms <= first.depart) return { ...first.at(ms), leg: 0 };
+      for (let i = 0; i < legs.length; i++) {
+        const l = legs[i];
+        if (ms < l.arrive) return { ...l.at(ms), leg: i };
+        const next = legs[i + 1];
+        if (next && ms < next.depart) {
+          // Waiting at the connection: on the ground, facing the next flight's course.
+          return { lat: l.to.lat, lon: l.to.lon, altitudeM: 0, heading: bearing(l.to, next.to), phase: 'ground', layover: i };
+        }
+      }
+      return { ...last.at(ms), leg: legs.length - 1 };
+    },
+  };
+}
+
 /** Signed angle from the aircraft's nose to the Qibla: negative = left, positive = right. */
 export const qiblaRelative = (p) => norm180(qiblaBearing(p) - p.heading);

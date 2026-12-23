@@ -1,4 +1,4 @@
-import { planFlight, planFromFix, computeEvents, currentPrayer, nextEvent, locate } from './prayers.js';
+import { planTrip, planFromFix, computeEvents, currentPrayer, nextEvent, locate } from './prayers.js';
 import { METHODS, ASR, HIGH_LATITUDE, PRAYERS, DEFAULT_SETTINGS } from './methods.js';
 import { loadAirports, byCode, search, nearest } from './airports.js';
 import { zonedToUtc, utcToZoned, fmtTime, fmtDay, fmtDuration } from './time.js';
@@ -31,22 +31,43 @@ const store = {
 };
 
 const today = new Date();
+const MAX_LEGS = 4;
+const LEG_FIELDS = { from: '', to: '', date: '', time: '', mode: 'duration', durH: '', durM: '', arrDate: '', arrTime: '' };
 const EXAMPLE = {
-  from: 'LHR',
-  to: 'KUL',
-  date: `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`,
-  time: '21:30',
-  mode: 'duration',
-  durH: 12,
-  durM: 50,
-  arrDate: '',
-  arrTime: '',
+  legs: [
+    {
+      ...LEG_FIELDS,
+      from: 'LHR',
+      to: 'KUL',
+      date: `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`,
+      time: '21:30',
+      durH: 12,
+      durM: 50,
+    },
+  ],
   example: true,
 };
 
+/**
+ * The form is a list of flights (legs); a connecting flight leaves from where
+ * the previous one landed, so its own `from` is ignored. Forms saved before
+ * connections existed held one flight's fields at the top level.
+ */
+function loadForm() {
+  const saved = store.get('form', {});
+  if (Array.isArray(saved.legs) && saved.legs.length) {
+    return { legs: saved.legs.slice(0, MAX_LEGS).map((l) => ({ ...LEG_FIELDS, ...l })), example: !!saved.example };
+  }
+  if (saved.from || saved.to) {
+    const leg = Object.fromEntries(Object.keys(LEG_FIELDS).map((k) => [k, saved[k] ?? LEG_FIELDS[k]]));
+    return { legs: [leg], example: !!saved.example };
+  }
+  return structuredClone(EXAMPLE);
+}
+
 const state = {
   tab: 'flight',
-  form: store.get('form', EXAMPLE),
+  form: loadForm(),
   settings: store.get('settings', DEFAULT_SETTINGS),
   plan: null,
   error: '',
@@ -70,55 +91,81 @@ const $tabs = document.getElementById('tabbar');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 // ——— computation ———
-function recompute() {
-  const f = state.form;
-  const from = byCode(f.from);
+/** Turn one leg of the form into {from, to, depart, arrive}, or an error message. */
+function readLeg(f, from) {
   const to = byCode(f.to);
-  state.plan = null;
-  state.error = '';
-  if (!from || !to) {
-    state.error = !from ? `Pick a departure airport — "${f.from}" isn't in the list.` : `Pick an arrival airport — "${f.to}" isn't in the list.`;
-    return;
-  }
-  if (from.iata === to.iata) {
-    state.error = 'Departure and arrival are the same airport.';
-    return;
-  }
-  if (!f.date || !f.time) {
-    state.error = 'Enter the departure date and time.';
-    return;
-  }
+  if (!from) return { error: `Pick a departure airport — "${f.from}" isn't in the list.` };
+  if (!to) return { error: f.to ? `Pick an arrival airport — "${f.to}" isn't in the list.` : 'Pick the arrival airport.' };
+  if (from.iata === to.iata) return { error: 'Departure and arrival are the same airport.' };
+  if (!f.date || !f.time) return { error: 'Enter the departure date and time.' };
   const depart = zonedToUtc(f.date, f.time, from.tz);
   let arrive;
   if (f.mode === 'arrival') {
-    if (!f.arrDate || !f.arrTime) {
-      state.error = 'Enter the arrival date and time, as printed on the ticket.';
-      return;
-    }
+    if (!f.arrDate || !f.arrTime) return { error: 'Enter the arrival date and time, as printed on the ticket.' };
     arrive = zonedToUtc(f.arrDate, f.arrTime, to.tz);
   } else {
     arrive = depart + ((+f.durH || 0) * 60 + (+f.durM || 0)) * MIN;
   }
   const span = arrive - depart;
   if (span < 20 * MIN) {
-    state.error =
-      f.mode === 'arrival'
-        ? 'Arrival is before (or right after) departure. Check the dates — arrival time is local time at the destination.'
-        : 'Enter the flight time (hours and minutes).';
-    return;
+    return {
+      error:
+        f.mode === 'arrival'
+          ? 'Arrival is before (or right after) departure. Check the dates — arrival time is local time at the destination.'
+          : 'Enter the flight time (hours and minutes).',
+    };
   }
-  if (span > 24 * HOUR) {
-    state.error = 'That flight is longer than 24 hours. Check the dates — arrival time is local time at the destination.';
-    return;
+  if (span > 24 * HOUR) return { error: 'That flight is longer than 24 hours. Check the dates — arrival time is local time at the destination.' };
+  return { leg: { from, to, depart, arrive } };
+}
+
+function recompute() {
+  const forms = state.form.legs;
+  state.plan = null;
+  state.error = '';
+  const legs = [];
+  for (let i = 0; i < forms.length; i++) {
+    const prefix = forms.length > 1 ? `Flight ${i + 1}: ` : '';
+    const from = i === 0 ? byCode(forms[0].from) : legs[i - 1].to;
+    const { leg, error } = readLeg(forms[i], from);
+    if (error) {
+      state.error = prefix + error;
+      return;
+    }
+    const prev = legs[i - 1];
+    if (prev) {
+      const where = cityName(prev.to);
+      if (leg.depart < prev.arrive + 10 * MIN) {
+        state.error = `${prefix}It leaves ${where} before flight ${i} has landed there. Check the dates — each time is local time at that airport.`;
+        return;
+      }
+      if (leg.depart - prev.arrive > 48 * HOUR) {
+        state.error = `${prefix}That's more than 48 hours in ${where}. Plan a stay that long as two separate trips.`;
+        return;
+      }
+    }
+    legs.push(leg);
   }
-  state.plan = { ...planFlight({ from, to, depart, arrive, settings: state.settings }), from, to };
+  state.plan = { ...planTrip({ legs, settings: state.settings }), from: legs[0].from, to: legs[legs.length - 1].to, legs };
   state.live.result = null;
 }
 
-/** Prayer windows (start → next boundary) and how each relates to the flight. */
+/** Time on the ground at each connection: {index, airport, start, end}. */
+function layovers(plan) {
+  return plan.legs.slice(0, -1).map((l, i) => ({ index: i, airport: l.to, start: l.arrive, end: plan.legs[i + 1].depart }));
+}
+
+const multi = (plan) => plan.legs.length > 1;
+const routeCodes = (plan) => [plan.legs[0].from, ...plan.legs.map((l) => l.to)].map((a) => a.iata);
+
+/**
+ * Prayer windows (start → next boundary) and how each relates to the journey.
+ * `ground` lists the parts of the window spent at a connecting airport.
+ */
 function windows(plan) {
   const main = plan.events.filter((e) => !e.note);
   const { depart, arrive } = plan.track;
+  const stops = layovers(plan);
   const out = [];
   main.forEach((e, i) => {
     if (!PRAYER_TYPES.includes(e.type)) return;
@@ -129,7 +176,12 @@ function windows(plan) {
     else if (e.time < depart && end.time > arrive) relation = 'spans';
     else if (e.time < depart) relation = 'before';
     else relation = 'after';
-    out.push({ start: e, end, relation });
+    const overlaps = stops
+      .map((s) => ({ ...s, from: Math.max(s.start, e.time), to: Math.min(s.end, end.time) }))
+      .filter((s) => s.to > s.from);
+    // A few minutes' overlap is no real chance to pray on the ground, so it isn't offered.
+    const ground = overlaps.filter((s) => s.to - s.from >= 10 * MIN);
+    out.push({ start: e, end, relation, ground, touchesGround: overlaps.length > 0 });
   });
   return out;
 }
@@ -161,7 +213,7 @@ function dial(rel, label, top = 'NOSE', glyph = 'plane') {
   return `<svg class="dial" viewBox="0 0 100 100" role="img" aria-label="${esc(label)}">
     <circle class="ring" cx="50" cy="50" r="47"/>
     <text x="50" y="10" text-anchor="middle">${top}</text>
-    ${glyph === 'phone' ? '<rect class="plane" x="41" y="31" width="18" height="38" rx="4"/>' : `<path class="plane" d="M50 30c1.6 0 2.4 2.4 2.4 4.6V44l14.6 8.6v3.6l-14.6-4.4v10.4l4.6 3.6v3l-7-1.8-7 1.8v-3l4.6-3.6V51.8L33 56.2v-3.6L47.6 44v-9.4c0-2.2.8-4.6 2.4-4.6z"/>`}
+    ${glyph === 'none' ? '<circle class="plane" cx="50" cy="50" r="3"/>' : glyph === 'phone' ? '<rect class="plane" x="41" y="31" width="18" height="38" rx="4"/>' : `<path class="plane" d="M50 30c1.6 0 2.4 2.4 2.4 4.6V44l14.6 8.6v3.6l-14.6-4.4v10.4l4.6 3.6v3l-7-1.8-7 1.8v-3l4.6-3.6V51.8L33 56.2v-3.6L47.6 44v-9.4c0-2.2.8-4.6 2.4-4.6z"/>`}
     ${
       rel === null
         ? ''
@@ -171,9 +223,37 @@ function dial(rel, label, top = 'NOSE', glyph = 'plane') {
   </svg>`;
 }
 
-function clocks(ms, plan) {
+function clocks(ms, plan, here) {
   const one = (a) => `<div class="clock"><span class="t">${fmtTime(ms, a.tz)}</span><span class="z">${esc(cityName(a))} · ${fmtDay(ms, a.tz)}</span></div>`;
-  return `<div class="clocks">${one(plan.from)}${one(plan.to)}</div>`;
+  const list = [plan.from, plan.to];
+  if (here && !list.includes(here)) list.splice(1, 0, here);
+  return `<div class="clocks${list.length > 2 ? ' three' : ''}">${list.map(one).join('')}</div>`;
+}
+
+/** The connecting airport an event falls at, if it's during a layover. */
+const layoverAt = (e, plan) => (e.position.layover === undefined ? null : plan.legs[e.position.layover].to);
+
+/** Qibla for an event: relative to the nose in the air, from north on the ground. */
+function eventQibla(e) {
+  if (e.position.phase === 'ground') {
+    const text = `${Math.round(e.qibla)}° from true north`;
+    return { text, dial: dial(norm180(e.qibla), `Qibla ${text}`, 'N', 'none') };
+  }
+  const text = describeQibla(e.qiblaRelative);
+  return { text, dial: dial(e.qiblaRelative, `Qibla ${text}`) };
+}
+
+/** Where in the journey an event falls, for the timeline. */
+function journeyLine(e, plan) {
+  const stop = layoverAt(e, plan);
+  if (stop) {
+    const l = plan.legs[e.position.layover];
+    const next = plan.legs[e.position.layover + 1];
+    return ['On the ground', `Layover in ${esc(cityName(stop))} · ${fmtDuration(e.time - l.arrive)} after landing · ${fmtDuration(next.depart - e.time)} to take-off`];
+  }
+  if (!multi(plan)) return ['In flight', `${fmtDuration(e.time - plan.track.depart)} after take-off · ${fmtDuration(plan.track.arrive - e.time)} to go`];
+  const l = plan.legs[e.position.leg];
+  return ['In flight', `${l.from.iata} → ${l.to.iata} · ${fmtDuration(e.time - l.depart)} after take-off · ${fmtDuration(l.arrive - e.time)} to landing`];
 }
 
 const NOTE_TEXT = {
@@ -196,19 +276,21 @@ function eventItem(e, plan) {
   if (e.type === 'sunrise') chips.push('<span class="chip">Fajr time ends</span>');
   if (e.rule === 'highLatitude') chips.push('<span class="chip warn">Estimated · high-latitude rule</span>');
   if (e.rule === 'interval') chips.push(`<span class="chip">${METHODS[state.settings.method].ishaMinutes} min after Maghrib</span>`);
-  const into = e.time - plan.track.depart;
-  const left = plan.track.arrive - e.time;
+  const stop = layoverAt(e, plan);
+  if (stop) chips.push(`<span class="chip">On the ground · ${esc(stop.iata)}</span>`);
+  const [phaseLabel, phaseText] = journeyLine(e, plan);
+  const q = eventQibla(e);
   return `<li class="tl ${e.type === 'sunrise' ? 'boundary' : 'prayer'}"><span class="node"></span><article class="ev">
     <div class="ev-head"><h3 class="ev-name">${p.en}</h3><span class="ev-ar" lang="ar">${p.ar}</span>${chips.join('')}</div>
-    ${clocks(e.time, plan)}
+    ${clocks(e.time, plan, stop)}
     <div class="ev-meta">
       <dl>
-        <dt>In flight</dt><dd>${fmtDuration(into)} after take-off · ${fmtDuration(left)} to go</dd>
+        <dt>${phaseLabel}</dt><dd>${phaseText}</dd>
         <dt>Position</dt><dd>${esc(where(e.position))}</dd>
-        <dt>Altitude</dt><dd>${feet(e.position.altitudeM)}</dd>
-        ${e.type === 'sunrise' ? '' : `<dt>Qibla</dt><dd>${describeQibla(e.qiblaRelative)}</dd>`}
+        ${stop ? '' : `<dt>Altitude</dt><dd>${feet(e.position.altitudeM)}</dd>`}
+        ${e.type === 'sunrise' ? '' : `<dt>Qibla</dt><dd>${q.text}</dd>`}
       </dl>
-      ${e.type === 'sunrise' ? '' : dial(e.qiblaRelative, `Qibla ${describeQibla(e.qiblaRelative)}`)}
+      ${e.type === 'sunrise' ? '' : q.dial}
     </div>
   </article></li>`;
 }
@@ -236,6 +318,29 @@ function endpointItem(kind, plan) {
   return `<li class="tl endpoint"><span class="node"></span><div class="ev">
     <div class="ep-line"><strong>${isDep ? 'Take-off' : 'Landing'} · ${a.iata}</strong><span>${fmtTime(t, a.tz)} ${fmtDay(t, a.tz)} local</span></div>
     ${callout}</div></li>`;
+}
+
+/** Landing at, and take-off from, a connecting airport. */
+function connectionItems(stop, plan) {
+  const a = stop.airport;
+  const next = plan.legs[stop.index + 1];
+  const landing = `<li class="tl endpoint"><span class="node"></span><div class="ev">
+    <div class="ep-line"><strong>Landing · ${a.iata}</strong><span>${fmtTime(stop.start, a.tz)} ${fmtDay(stop.start, a.tz)} local</span></div>
+    <div class="callout"><b>Layover in ${esc(cityName(a))} · ${fmtDuration(stop.end - stop.start)}</b>On the ground, prayer times are ${esc(cityName(a))}’s ordinary times.</div></div></li>`;
+  const takeoff = `<li class="tl endpoint"><span class="node"></span><div class="ev">
+    <div class="ep-line"><strong>Take-off · ${a.iata} → ${next.to.iata}</strong><span>${fmtTime(stop.end, a.tz)} ${fmtDay(stop.end, a.tz)} local</span></div></div></li>`;
+  return [
+    { time: stop.start, order: 0, html: landing },
+    { time: stop.end, order: 2, html: takeoff },
+  ];
+}
+
+/** Everything on the timeline in time order. */
+function timelineItems(plan) {
+  const items = plan.inFlight.map((e) => ({ time: e.time, order: 1, html: eventItem(e, plan) }));
+  for (const stop of layovers(plan)) items.push(...connectionItems(stop, plan));
+  items.sort((a, b) => a.time - b.time || a.order - b.order);
+  return [endpointItem('depart', plan), ...items.map((i) => i.html), endpointItem('arrive', plan)].join('');
 }
 
 // ——— chart: sun elevation seen from the aircraft ———
@@ -289,10 +394,20 @@ function chartSvg(plan, width) {
     })
     .join('');
 
-  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Sun elevation seen from the aircraft over the flight">
+  const ground = layovers(plan)
+    .map((st) => {
+      const x1 = x(st.start);
+      const x2 = x(st.end);
+      const label = x2 - x1 > 26 ? `<text class="band-lbl" x="${(x1 + x2) / 2}" y="${H - m.b - 6}" text-anchor="middle">${st.airport.iata}</text>` : '';
+      return `<rect class="layover" x="${x1}" y="${m.t}" width="${x2 - x1}" height="${H - m.t - m.b}"/>${label}`;
+    })
+    .join('');
+
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Sun elevation seen from the aircraft over the ${multi(plan) ? 'journey' : 'flight'}">
     ${band(hi, -0.833, 'var(--day)', 0.55, 'Day')}
     ${band(-0.833, -18, 'var(--twilight)', 0.55, 'Twilight')}
     ${band(-18, lo, 'var(--night)', 0.28, 'Night')}
+    ${ground}
     ${grid}
     <path d="${line('horizon')}" fill="none" stroke="var(--horizon)" stroke-width="1.25" stroke-dasharray="4 3"/>
     <path d="${line('altitude')}" fill="none" stroke="var(--sun)" stroke-width="2" stroke-linejoin="round"/>
@@ -344,47 +459,98 @@ function attachChart(container, plan) {
 // ——— views ———
 const masthead = () => `<header class="masthead"><h1 class="brand">Salah Aloft<small lang="ar">صلاة</small></h1><span class="offline">Works offline</span></header>`;
 
+/** Form fields are addressed as "<leg>.<field>", e.g. "1.durH". */
+function field(key) {
+  const [i, name] = key.split('.');
+  return state.form.legs[+i]?.[name] ?? '';
+}
+
 function airportField(key, label) {
-  const a = byCode(state.form[key]);
+  const value = field(key);
+  const a = byCode(value);
   return `<label class="field" for="f-${key}"><span>${label}</span>
-    <input id="f-${key}" class="code" data-key="${key}" data-airport value="${esc(state.form[key])}" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="40" enterkeyhint="next">
+    <input id="f-${key}" class="code" data-key="${key}" data-airport value="${esc(value)}" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="40" enterkeyhint="next">
     <span class="hint" id="h-${key}">${a ? esc(`${cityName(a)} · ${a.name}`) : 'Code or city'}</span>
     <ul class="suggest" id="s-${key}" hidden></ul></label>`;
 }
 
-function flightForm() {
-  const f = state.form;
+/** Where a connecting flight leaves from: the previous flight's destination. */
+function viaText(i) {
+  const a = byCode(state.form.legs[i - 1].to);
+  return a ? `from ${a.iata} · ${cityName(a)}` : 'from the previous flight’s arrival airport';
+}
+
+function timesFields(i) {
+  const f = state.form.legs[i];
   const dur = f.mode === 'duration';
-  return `<section class="panel" aria-labelledby="plan-h">
-    <h2 id="plan-h">Your flight</h2>
-    <div class="route-inputs">${airportField('from', 'From')}<button class="swap" type="button" data-action="swap" aria-label="Swap airports">⇄</button>${airportField('to', 'To')}</div>
-    <div class="row tight">
-      <label class="field" for="f-date"><span>Departure date</span><input id="f-date" type="date" data-key="date" value="${esc(f.date)}"></label>
-      <label class="field" for="f-time"><span>Time (local)</span><input id="f-time" type="time" data-key="time" value="${esc(f.time)}"></label>
+  const k = (name) => `${i}.${name}`;
+  const input = (name, label, attrs) =>
+    `<label class="field" for="f-${k(name)}"><span>${label}</span><input id="f-${k(name)}" ${attrs} data-key="${k(name)}" value="${esc(f[name])}"></label>`;
+  return `<div class="row tight">
+      ${input('date', 'Departure date', 'type="date"')}
+      ${input('time', 'Time (local)', 'type="time"')}
     </div>
     <div class="segmented" role="group" aria-label="How to enter the arrival">
-      <button type="button" data-action="mode" data-mode="duration" aria-pressed="${dur}">Flight time</button>
-      <button type="button" data-action="mode" data-mode="arrival" aria-pressed="${!dur}">Arrival time</button>
+      <button type="button" data-action="mode" data-leg="${i}" data-mode="duration" aria-pressed="${dur}">Flight time</button>
+      <button type="button" data-action="mode" data-leg="${i}" data-mode="arrival" aria-pressed="${!dur}">Arrival time</button>
     </div>
     ${
       dur
         ? `<div class="row tight">
-      <label class="field" for="f-durH"><span>Hours</span><input id="f-durH" type="number" inputmode="numeric" min="0" max="23" data-key="durH" value="${esc(f.durH)}"></label>
-      <label class="field" for="f-durM"><span>Minutes</span><input id="f-durM" type="number" inputmode="numeric" min="0" max="59" data-key="durM" value="${esc(f.durM)}"></label></div>`
+      ${input('durH', 'Hours', 'type="number" inputmode="numeric" min="0" max="23"')}
+      ${input('durM', 'Minutes', 'type="number" inputmode="numeric" min="0" max="59"')}</div>`
         : `<div class="row tight">
-      <label class="field" for="f-arrDate"><span>Arrival date</span><input id="f-arrDate" type="date" data-key="arrDate" value="${esc(f.arrDate)}"></label>
-      <label class="field" for="f-arrTime"><span>Time (local)</span><input id="f-arrTime" type="time" data-key="arrTime" value="${esc(f.arrTime)}"></label></div>`
-    }
+      ${input('arrDate', 'Arrival date', 'type="date"')}
+      ${input('arrTime', 'Time (local)', 'type="time"')}</div>`
+    }`;
+}
+
+function flightForm() {
+  const legs = state.form.legs;
+  const first = legs.length === 1
+    ? `<div class="route-inputs">${airportField('0.from', 'From')}<button class="swap" type="button" data-action="swap" aria-label="Swap airports">⇄</button>${airportField('0.to', 'To')}</div>`
+    : `<div class="leg-head"><h3>Flight 1</h3></div>
+    <div class="row tight">${airportField('0.from', 'From')}${airportField('0.to', 'To')}</div>`;
+  const connections = legs
+    .slice(1)
+    .map((_, j) => {
+      const i = j + 1;
+      return `<div class="leg">
+      <div class="leg-head"><h3>Flight ${i + 1} <span class="via" id="via-${i}">${esc(viaText(i))}</span></h3>
+        <button class="link-btn" type="button" data-action="remove-leg" data-leg="${i}">Remove</button></div>
+      ${airportField(`${i}.to`, 'To')}
+      ${timesFields(i)}</div>`;
+    })
+    .join('');
+  return `<section class="panel" aria-labelledby="plan-h">
+    <h2 id="plan-h">${legs.length > 1 ? 'Your journey' : 'Your flight'}</h2>
+    ${first}
+    ${timesFields(0)}
+    ${connections}
+    ${legs.length < MAX_LEGS ? '<button class="btn ghost" type="button" data-action="add-leg">+ Add connecting flight</button>' : ''}
   </section>
   <div id="results" aria-live="polite"></div>`;
 }
 
-const RELATION = {
-  inside: (w, p) => `Whole window is in the air — pray on board (${fmtTime(w.start.time, p.from.tz)}–${fmtTime(w.end.time, p.from.tz)} ${esc(cityName(p.from))} time)`,
-  before: (w, p) => `Began before take-off; ends ${fmtDuration(w.end.time - p.track.depart)} into the flight`,
-  after: (w, p) => `Begins in the air; lasts until ${fmtDuration(w.end.time - p.track.arrive)} after landing`,
-  spans: () => 'In effect for the whole flight',
-};
+/** One line on how a prayer window falls across the journey. */
+function relationText(w, p) {
+  const trip = multi(p) ? 'journey' : 'flight';
+  const g = w.ground;
+  const onGround = g.map((s) => `on the ground in ${esc(cityName(s.airport))} ${fmtTime(s.from, s.airport.tz)}–${fmtTime(s.to, s.airport.tz)} local`);
+  // Whole window during one layover: an ordinary prayer at the airport.
+  if (g.length === 1 && g[0].from === w.start.time && g[0].to === w.end.time) {
+    return `Whole window is during your layover — pray at the airport in ${esc(cityName(g[0].airport))} (${fmtTime(w.start.time, g[0].airport.tz)}–${fmtTime(w.end.time, g[0].airport.tz)} local)`;
+  }
+  let text;
+  if (w.relation === 'inside') {
+    text = w.touchesGround
+      ? `Whole window is during the ${trip} (${fmtTime(w.start.time, p.from.tz)}–${fmtTime(w.end.time, p.from.tz)} ${esc(cityName(p.from))} time)`
+      : `Whole window is in the air — pray on board (${fmtTime(w.start.time, p.from.tz)}–${fmtTime(w.end.time, p.from.tz)} ${esc(cityName(p.from))} time)`;
+  } else if (w.relation === 'before') text = `Began before take-off; ends ${fmtDuration(w.end.time - p.track.depart)} into the ${trip}`;
+  else if (w.relation === 'after') text = `Begins ${g.length ? `during the ${trip}` : 'in the air'}; lasts until ${fmtDuration(w.end.time - p.track.arrive)} after landing`;
+  else text = `In effect for the whole ${trip}`;
+  return g.length ? `${text}. Can be prayed ${onGround.join(', and ')}` : text;
+}
 
 function results() {
   if (state.error) return `<section class="panel"><p class="error" role="alert">${esc(state.error)}</p></section>`;
@@ -394,18 +560,20 @@ function results() {
   const ws = windows(plan);
   const glance = ws.length
     ? `<ul class="prose" style="padding-left:18px;margin:0">${ws
-        .map((w) => `<li><strong>${PRAYERS[w.start.type].en}</strong> — ${RELATION[w.relation](w, plan)}</li>`)
+        .map((w) => `<li><strong>${PRAYERS[w.start.type].en}</strong> — ${relationText(w, plan)}</li>`)
         .join('')}</ul>`
-    : '<p class="prose">No prayer time falls within this flight.</p>';
-  const items = [endpointItem('depart', plan), ...plan.inFlight.map((e) => eventItem(e, plan)), endpointItem('arrive', plan)].join('');
+    : `<p class="prose">No prayer time falls within this ${multi(plan) ? 'journey' : 'flight'}.</p>`;
+  const items = timelineItems(plan);
   return `
   <section class="panel summary" aria-label="Flight summary">
     ${state.form.example ? '<span class="example-tag">Example flight — enter yours above</span>' : ''}
-    <div class="route">${plan.from.iata}<i></i>${plan.to.iata}</div>
-    <div class="cities"><span>${esc(cityName(plan.from))}</span><span>${esc(cityName(plan.to))}</span></div>
-    <div class="facts"><span><b>${fmtDuration(arrive - depart)}</b> in the air</span><span><b>${Math.round(plan.track.distanceKm).toLocaleString()}</b> km</span><span><b>${METHODS[state.settings.method].name}</b></span></div>
+    <div class="route">${routeCodes(plan).join('<i></i>')}</div>
+    <div class="cities">${[plan.legs[0].from, ...plan.legs.map((l) => l.to)].map((a) => `<span>${esc(cityName(a))}</span>`).join('')}</div>
+    <div class="facts"><span><b>${fmtDuration(plan.track.airMs)}</b> in the air</span>${layovers(plan)
+      .map((st) => `<span><b>${fmtDuration(st.end - st.start)}</b> in ${esc(cityName(st.airport))}</span>`)
+      .join('')}<span><b>${Math.round(plan.track.distanceKm).toLocaleString()}</b> km</span><span><b>${METHODS[state.settings.method].name}</b></span></div>
   </section>
-  <section class="panel" aria-labelledby="glance-h"><h2 id="glance-h">Prayers during this flight</h2>${glance}</section>
+  <section class="panel" aria-labelledby="glance-h"><h2 id="glance-h">Prayers during this ${multi(plan) ? 'journey' : 'flight'}</h2>${glance}</section>
   ${remindersPanel(plan)}
   <section class="panel" aria-labelledby="sun-h">
     <h2 id="sun-h">Sun seen from your seat</h2>
@@ -419,7 +587,8 @@ function results() {
 /** Identifies a planned flight and the settings that shaped its times. */
 function planKey(plan) {
   const s = state.settings;
-  return [plan.from.iata, plan.to.iata, plan.track.depart, plan.track.arrive, s.method, s.asr, s.highLatitude, s.visibleHorizon, s.cruiseM].join('|');
+  const legs = plan.legs.map((l) => `${l.from.iata}-${l.to.iata}-${l.depart}-${l.arrive}`);
+  return [...legs, s.method, s.asr, s.highLatitude, s.visibleHorizon, s.cruiseM].join('|');
 }
 
 /** Notifications for this flight: each prayer time beginning in the air, and 15 minutes before one ends. */
@@ -428,7 +597,12 @@ function buildReminders(plan, now) {
   const add = (at, title, body) => at > now + 30000 && out.push({ at, title, body });
   for (const e of plan.inFlight) {
     if (e.note || !PRAYER_TYPES.includes(e.type)) continue;
-    add(e.time, `${PRAYERS[e.type].en} time has begun`, `Qibla ${describeQibla(e.qiblaRelative).toLowerCase()} · ${where(e.position)}`);
+    const stop = layoverAt(e, plan);
+    add(
+      e.time,
+      `${PRAYERS[e.type].en} time has begun`,
+      stop ? `You’re on the ground in ${cityName(stop)} · Qibla ${eventQibla(e).text}` : `Qibla ${describeQibla(e.qiblaRelative).toLowerCase()} · ${where(e.position)}`,
+    );
   }
   for (const w of windows(plan)) {
     if (w.relation !== 'inside' && w.relation !== 'before') continue;
@@ -453,13 +627,13 @@ function remindersPanel(plan) {
       r.late ? ' Android may deliver them a few minutes late: allow “Alarms & reminders” for Salah Aloft in your phone’s settings, then set them again.' : ''
     }</p><button class="btn ghost" type="button" data-action="remind-cancel">Cancel reminders</button>`;
   } else if (!upcoming) {
-    body = '<p class="status">No prayer times are still to come on this flight.</p>';
+    body = `<p class="status">No prayer times are still to come on this ${multi(plan) ? 'journey' : 'flight'}.</p>`;
   } else {
     body = `${r.count ? `<p class="status">Reminders are set for another flight (${esc(r.label)}). Setting these replaces them.</p>` : ''}
-      <button class="btn" type="button" data-action="remind">Remind me during this flight</button>`;
+      <button class="btn" type="button" data-action="remind">Remind me during this ${multi(plan) ? 'journey' : 'flight'}</button>`;
   }
   return `<section class="panel" aria-labelledby="rem-h"><h2 id="rem-h">Reminders</h2>
-    <p class="prose">An alert when each prayer time begins in the air, and 15 minutes before one ends. They work in airplane mode. If your departure time changes, update the flight above and set them again.</p>
+    <p class="prose">An alert when each prayer time begins during the ${multi(plan) ? 'journey' : 'flight'}, and 15 minutes before one ends. They work in airplane mode. If a departure time changes, update the ${multi(plan) ? 'flights' : 'flight'} above and set them again.</p>
     ${body}${state.reminderMsg ? `<p class="status" role="status">${esc(state.reminderMsg)}</p>` : ''}</section>`;
 }
 
@@ -471,7 +645,7 @@ async function setReminders() {
     if (result.denied) {
       state.reminderMsg = 'Notifications are off for Salah Aloft. Turn them on in your phone’s settings, then try again.';
     } else {
-      state.reminders = { key: planKey(plan), count: result.scheduled, late: result.late, label: `${plan.from.iata} → ${plan.to.iata}` };
+      state.reminders = { key: planKey(plan), count: result.scheduled, late: result.late, label: routeCodes(plan).join(' → ') };
       store.set('reminders', state.reminders);
     }
   } catch (err) {
@@ -510,32 +684,47 @@ function liveView() {
   const L = state.live;
   const fresh = L.fix && now - L.fixAt < 3 * MIN;
   const { depart, arrive } = plan.track;
+  // Where the schedule puts us: before take-off, in the air on a leg, at a connection, or landed.
+  const sched = plan.track.at(now);
+  const stop = sched.layover === undefined ? null : layovers(plan)[sched.layover];
+  const schedGround = now <= depart || now >= arrive || !!stop;
+  // A fix moving at airliner speed or height means airborne, whatever the schedule says (delays).
+  const airborneFix = fresh && (L.fix.speed > 50 || L.fix.altitudeM > 1500);
+  const onGround = !airborneFix && schedGround;
+  // The leg we're on, or the next one if we're waiting for it.
+  const legIndex = stop ? stop.index + 1 : now <= depart ? 0 : sched.leg ?? plan.legs.length - 1;
+  const leg = plan.legs[Math.min(legIndex, plan.legs.length - 1)];
   let events = plan.events;
   let here;
   let source;
-  if (fresh) {
-    const key = `${L.fixAt}`;
+  let landing = leg.arrive;
+  if (!onGround && fresh) {
+    const key = `${L.fixAt}|${legIndex}`;
     if (L.resultKey !== key) {
-      L.result = planFromFix({ plan, to: plan.to, fix: L.fix, now, settings: state.settings });
+      L.result = planFromFix({ plan, fix: L.fix, now, settings: state.settings, legIndex });
       L.resultKey = key;
     }
     events = L.result.events;
     here = L.result.here;
-    source = `GPS · ±${Math.round(L.fix.accuracy ?? 0)} m · ${Math.round((now - L.fixAt) / 1000)} s ago`;
-  } else {
+    landing = L.result.arrive;
+  } else if (!onGround) {
     here = locate(plan.track, { time: now }).position;
-    source = now < depart ? 'Before take-off — times from your flight plan' : now > arrive ? 'Flight has landed' : 'Estimated from the schedule';
-    if (now < depart || now > arrive) {
-      // On the ground: times for the airport you're at (the plan only covers a day either side
-      // of the flight). Before take-off, what comes after departure still follows the flight.
-      const still = { at: () => ({ lat: here.lat, lon: here.lon, altitudeM: 0, heading: 0 }) };
-      const ground = computeEvents(still, now - 30 * HOUR, now + 30 * HOUR, state.settings);
-      events = now < depart ? ground.filter((e) => e.time <= depart).concat(plan.events.filter((e) => e.time > depart)) : ground;
-    }
+  } else {
+    here = fresh ? { lat: L.fix.lat, lon: L.fix.lon, altitudeM: 0, heading: 0 } : locate(plan.track, { time: now }).position;
+    // On the ground: times for the airport you're at (the plan only covers a day either side
+    // of the journey). Before the next take-off, what comes after it still follows the flights.
+    const still = { at: () => ({ lat: here.lat, lon: here.lon, altitudeM: 0, heading: 0 }) };
+    const ground = computeEvents(still, now - 30 * HOUR, now + 30 * HOUR, state.settings);
+    const nextDepart = plan.legs.find((l) => l.depart > now)?.depart;
+    events = nextDepart ? ground.filter((e) => e.time <= nextDepart).concat(plan.events.filter((e) => e.time > nextDepart)) : ground;
   }
+  if (fresh) source = `GPS · ±${Math.round(L.fix.accuracy ?? 0)} m · ${Math.round((now - L.fixAt) / 1000)} s ago`;
+  else if (now < depart) source = 'Before take-off — times from your flight plan';
+  else if (now > arrive) source = multi(plan) ? 'Journey complete' : 'Flight has landed';
+  else if (stop) source = `On the ground in ${cityName(stop.airport)} — times from your flight plan`;
+  else source = 'Estimated from the schedule';
   const cur = currentPrayer(events, now);
   const next = nextEvent(events, now);
-  const onGround = !fresh && (now < depart || now > arrive);
   const qibla = qiblaBearing(here);
   // On the ground the aircraft's nose means nothing yet, so point relative to north.
   const rel = onGround ? norm180(qibla) : norm180(qibla - here.heading);
@@ -545,13 +734,17 @@ function liveView() {
   const phone = compass && L.compass.mode === 'phone';
   const title = cur?.type ? `${PRAYERS[cur.type].en} time<span class="ev-ar" lang="ar">${PRAYERS[cur.type].ar}</span>` : 'No prayer due now';
   const since = cur?.type ? `Began ${fmtDuration(now - cur.since.time)} ago` : '';
-  const phase = now < depart ? `Take-off in ${fmtDuration(depart - now)}` : now > arrive ? `Landed ${fmtDuration(now - arrive)} ago` : `${fmtDuration(arrive - now)} to landing`;
+  let phase;
+  if (now < depart && onGround) phase = `Take-off in ${fmtDuration(depart - now)}`;
+  else if (now > arrive && onGround) phase = `Landed ${fmtDuration(now - arrive)} ago`;
+  else if (stop && onGround) phase = `Layover in ${esc(cityName(stop.airport))} · take-off in ${fmtDuration(Math.max(0, stop.end - now))}`;
+  else phase = `${multi(plan) ? `${leg.from.iata} → ${leg.to.iata} · ` : ''}${fmtDuration(Math.max(0, landing - now))} to landing`;
   return `
   <section class="panel live-now" aria-live="polite">
-    <span class="eyebrow">${esc(plan.from.iata)} → ${esc(plan.to.iata)} · ${phase}</span>
+    <span class="eyebrow">${routeCodes(plan).map(esc).join(' → ')} · ${phase}</span>
     <p class="big">${title}</p>
     ${since ? `<span class="status">${since}</span>` : ''}
-    ${next ? `<span class="countdown">${PRAYERS[next.type].en} in ${fmtDuration(next.time - now)} · ${fmtTime(next.time, plan.from.tz)} ${esc(plan.from.iata)} / ${fmtTime(next.time, plan.to.tz)} ${esc(plan.to.iata)}</span>` : ''}
+    ${next ? `<span class="countdown">${PRAYERS[next.type].en} in ${fmtDuration(next.time - now)} · ${[...(stop && onGround ? [stop.airport] : []), plan.from, plan.to].map((a) => `${fmtTime(next.time, a.tz)} ${esc(a.iata)}`).join(' / ')}</span>` : ''}
   </section>
   <section class="panel">
     <h2>Qibla ${onGround ? 'from the airport' : 'from your seat'}</h2>
@@ -718,25 +911,55 @@ function render() {
 }
 
 // ——— interaction ———
+/** `changes` maps "<leg>.<field>" keys to values. */
 function saveForm(changes) {
-  Object.assign(state.form, changes, { example: false });
+  for (const [key, value] of Object.entries(changes)) {
+    const [i, name] = key.split('.');
+    state.form.legs[+i][name] = value;
+    // A connecting flight leaves from here: keep its heading up to date.
+    const via = document.getElementById(`via-${+i + 1}`);
+    if (name === 'to' && via) via.textContent = viaText(+i + 1);
+  }
+  state.form.example = false;
   store.set('form', state.form);
   recompute();
   renderResults();
 }
 
-function setMode(mode) {
-  const f = state.form;
+function setMode(i, mode) {
+  const f = state.form.legs[i];
   if (mode === f.mode) return;
   // Carry the current flight over so switching doesn't lose it.
-  if (state.plan) {
-    const { depart, arrive } = state.plan.track;
-    const arr = utcToZoned(arrive, state.plan.to.tz);
-    const mins = Math.round((arrive - depart) / MIN);
+  const leg = state.plan?.legs[i];
+  if (leg) {
+    const arr = utcToZoned(leg.arrive, leg.to.tz);
+    const mins = Math.round((leg.arrive - leg.depart) / MIN);
     Object.assign(f, { arrDate: arr.date, arrTime: arr.time, durH: Math.floor(mins / 60), durM: mins % 60 });
   }
   f.mode = mode;
-  store.set('form', f);
+  store.set('form', state.form);
+  render();
+}
+
+/** A new connecting flight, leaving two hours after the last one lands (if that's known). */
+function addLeg() {
+  const legs = state.form.legs;
+  if (legs.length >= MAX_LEGS) return;
+  const last = state.plan?.legs.length === legs.length ? state.plan.legs[legs.length - 1] : null;
+  const leg = { ...LEG_FIELDS };
+  if (last) Object.assign(leg, utcToZoned(last.arrive + 2 * HOUR, last.to.tz));
+  legs.push(leg);
+  state.form.example = false;
+  store.set('form', state.form);
+  recompute();
+  render();
+  document.getElementById(`f-${legs.length - 1}.to`)?.focus();
+}
+
+function removeLeg(i) {
+  state.form.legs.splice(i, 1);
+  store.set('form', state.form);
+  recompute();
   render();
 }
 
@@ -814,11 +1037,13 @@ $app.addEventListener('click', (ev) => {
   if (btn.dataset.pick) return pickAirport(btn.dataset.for, btn.dataset.pick);
   const action = btn.dataset.action;
   if (action === 'swap') {
-    const { from, to } = state.form;
-    saveForm({ from: to, to: from });
+    const { from, to } = state.form.legs[0];
+    saveForm({ '0.from': to, '0.to': from });
     return render();
   }
-  if (action === 'mode') return setMode(btn.dataset.mode);
+  if (action === 'mode') return setMode(+btn.dataset.leg, btn.dataset.mode);
+  if (action === 'add-leg') return addLeg();
+  if (action === 'remove-leg') return removeLeg(+btn.dataset.leg);
   if (action === 'gps-start') return startGps();
   if (action === 'gps-stop') return stopGps();
   if (action === 'compass') return setCompassMode(btn.dataset.mode);

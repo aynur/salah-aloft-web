@@ -4,7 +4,7 @@
 // wherever the aircraft is at that moment.
 
 import { sunAt, asrAltitude, horizonDip } from './solar.js';
-import { makeFlight, qiblaBearing, qiblaRelative, distanceKm } from './route.js';
+import { makeFlight, makeJourney, qiblaBearing, qiblaRelative, distanceKm } from './route.js';
 import { METHODS, ASR, HIGH_LATITUDE } from './methods.js';
 
 const MIN = 60000;
@@ -206,7 +206,24 @@ export const nextEvent = (events, t) => events.find((e) => !e.note && e.time > t
  * Returns the in-flight events plus what's in effect at take-off and next after landing.
  */
 export function planFlight({ from, to, depart, arrive, settings }) {
-  const track = makeFlight({ from, to, depart, arrive, cruiseM: settings.cruiseM });
+  return planTrip({ legs: [{ from, to, depart, arrive }], settings });
+}
+
+/**
+ * Plan a journey of one or more flights. `legs` are {from, to, depart, arrive} in
+ * order; each leg's `from` is the previous leg's `to`. Between legs the
+ * passenger is on the ground at the connecting airport, so prayer times there
+ * are that city's ordinary times. Events from take-off to final landing are in
+ * `inFlight` (the name predates connections); `e.position.layover` marks the
+ * ones that fall on the ground at a connection.
+ */
+export function planTrip({ legs, settings }) {
+  const track = makeJourney(legs.map((l) => makeFlight({ ...l, cruiseM: settings.cruiseM })));
+  return planTrack(track, settings);
+}
+
+function planTrack(track, settings) {
+  const { depart, arrive } = track;
   // Scan a day either side so nights that straddle the flight are complete.
   const events = computeEvents(track, depart - 30 * HOUR, arrive + 30 * HOUR, settings).map((e) => locate(track, e));
   const inFlight = events.filter((e) => e.time > depart && e.time < arrive);
@@ -224,18 +241,32 @@ export function planFlight({ from, to, depart, arrive, settings }) {
 }
 
 /**
- * Re-plan the rest of the flight from a live GPS fix
- * ({lat, lon, altitudeM?, heading?, speed? m/s}) at time `now`: straight on
- * to the destination, arriving at the scheduled time or, if that has passed,
- * at the fix's ground speed.
+ * Re-plan the rest of the journey from a live GPS fix
+ * ({lat, lon, altitudeM?, heading?, speed? m/s}) at time `now`, taken in the air
+ * on leg `legIndex` of `plan`: straight on to that leg's destination, arriving
+ * at the scheduled time or, if that has passed, at the fix's ground speed; then
+ * the remaining legs as scheduled (pushed later if this leg now lands after the
+ * next one was due to leave).
  */
-export function planFromFix({ plan, to, fix, now, settings }) {
+export function planFromFix({ plan, fix, now, settings, legIndex = 0 }) {
+  const legs = plan.track.legs ?? [plan.track];
+  const leg = legs[legIndex];
+  const to = leg.to;
   const remainingKm = distanceKm(fix, to);
   const speed = fix.speed > 50 ? fix.speed : 250;
-  const arrive = plan.track.arrive > now + 10 * MIN ? plan.track.arrive : now + ((remainingKm * 1000) / speed) * 1000;
+  const arrive = leg.arrive > now + 10 * MIN ? leg.arrive : now + ((remainingKm * 1000) / speed) * 1000;
   const cruiseM = fix.altitudeM > 1000 ? fix.altitudeM : settings.cruiseM;
-  const track = makeFlight({ from: fix, to, depart: now, arrive, cruiseM, climbMin: 0, startAltitudeM: cruiseM });
-  const events = computeEvents(track, now - 30 * HOUR, arrive + 30 * HOUR, settings).map((e) => locate(track, e));
+  const flights = [makeFlight({ from: fix, to, depart: now, arrive, cruiseM, climbMin: 0, startAltitudeM: cruiseM })];
+  let shift = 0;
+  for (const l of legs.slice(legIndex + 1)) {
+    const prevArrive = flights[flights.length - 1].arrive;
+    // A late arrival can't be followed by a departure before it: keep at least 20 min on the ground.
+    shift = Math.max(shift, prevArrive + 20 * MIN - l.depart);
+    const s = Math.max(0, shift);
+    flights.push(makeFlight({ from: l.from, to: l.to, depart: l.depart + s, arrive: l.arrive + s, cruiseM: settings.cruiseM }));
+  }
+  const track = makeJourney(flights);
+  const events = computeEvents(track, now - 30 * HOUR, track.arrive + 30 * HOUR, settings).map((e) => locate(track, e));
   const here = { ...track.at(now), ...(Number.isFinite(fix.heading) ? { heading: fix.heading } : {}) };
   return { track, events, here, arrive, remainingKm };
 }
