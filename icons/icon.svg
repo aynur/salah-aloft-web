@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#111a29"/>
+  <!-- the curved horizon seen from cruising altitude -->
+  <path d="M40 372 Q256 322 472 372" fill="none" stroke="#56647a" stroke-width="12" stroke-linecap="round"/>
+  <!-- crescent -->
+  <path d="M318 96a92 92 0 1 0 76 146a74 74 0 1 1 -76 -146z" fill="#e2b35c"/>
+  <!-- aircraft -->
+  <path fill="#e6ebf2" transform="translate(150 250) rotate(40) scale(3.4)" d="M0 -22c1.6 0 2.4 2.4 2.4 4.6V-8l14.6 8.6v3.6L2.4-0.2v10.4l4.6 3.6v3l-7-1.8-7 1.8v-3l4.6-3.6V-0.2L-17 4.2v-3.6L-2.4-8v-9.4c0-2.2.8-4.6 2.4-4.6z"/>
+</svg>
