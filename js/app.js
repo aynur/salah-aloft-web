@@ -1107,12 +1107,43 @@ window.addEventListener('resize', () => {
   resizeTimer = setTimeout(() => state.tab === 'flight' && renderResults(), 150);
 });
 
+// ——— updates ———
+/**
+ * The service worker starts the saved copy of the app at once and fetches a new
+ * version in the background. When the new version takes over, reload so it shows
+ * now rather than at the next launch. The form is saved on every change, so a
+ * reload loses nothing, but wait while GPS is on (it would need a tap to restart)
+ * until the app goes to the background.
+ */
+function registerServiceWorker() {
+  const sw = navigator.serviceWorker;
+  const updating = !!sw.controller; // no controller = first install: nothing to replace
+  let pending = false;
+  const reload = () => {
+    if (state.live.stop) {
+      pending = true;
+      return;
+    }
+    location.reload();
+  };
+  sw.addEventListener('controllerchange', () => updating && reload());
+  sw.register('sw.js')
+    .then((reg) => {
+      // A Home Screen app is often resumed rather than relaunched: check again when it comes back.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') reg.update().catch(() => {});
+        else if (pending) location.reload();
+      });
+    })
+    .catch(() => {});
+}
+
 // ——— boot ———
 (async () => {
   await loadAirports();
   recompute();
   render();
   if (!isNative && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol) && !globalThis.__AIRPORTS__) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    registerServiceWorker();
   }
 })();

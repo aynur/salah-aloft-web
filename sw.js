@@ -1,7 +1,7 @@
 // Cache-first service worker: everything the app needs ships in this list,
 // so once installed it runs with no network at all (airplane mode).
 // VERSION is stamped with a content hash by tools/deploy-web.mjs; add new files below.
-const VERSION = 'salah-aloft-cc1b800c21';
+const VERSION = 'salah-aloft-bd8a34e214';
 const FILES = [
   './',
   'index.html',
@@ -29,7 +29,9 @@ const FILES = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));
+  // cache: 'reload' skips the browser's HTTP cache, so a new version never mixes in old files.
+  const fresh = FILES.map((f) => new Request(f, { cache: 'reload' }));
+  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(fresh)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
