@@ -1,7 +1,7 @@
 // Cache-first service worker: everything the app needs ships in this list,
 // so once installed it runs with no network at all (airplane mode).
 // VERSION is stamped with a content hash by tools/deploy-web.mjs; add new files below.
-const VERSION = 'salah-aloft-bd8a34e214';
+const VERSION = 'salah-aloft-85a5913c62';
 const FILES = [
   './',
   'index.html',

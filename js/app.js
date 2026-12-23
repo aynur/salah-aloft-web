@@ -150,6 +150,38 @@ function recompute() {
   state.live.result = null;
 }
 
+// Rough allowances at a connection: getting off the plane, and boarding before departure.
+const DEPLANE = 15 * MIN;
+const BOARDING = 30 * MIN;
+// Prayer times that end this soon after take-off can't really be prayed on board (still climbing).
+const CLIMB = 30 * MIN;
+const TIGHT = 45 * MIN;
+
+/**
+ * Whether the chance to pray at a connecting airport is tight: little time between
+ * getting off the plane and boarding, and no chance left on board afterwards.
+ * Returns {usable, endsAfterTakeoff} (ms) or null.
+ */
+function tightness(overlap, windowEnd) {
+  if (windowEnd > overlap.end + CLIMB) return null; // can still be prayed on the next flight
+  const from = Math.max(overlap.from, overlap.start + DEPLANE);
+  const to = Math.min(overlap.to, overlap.end - BOARDING);
+  const usable = Math.max(0, to - from);
+  return usable < TIGHT ? { usable, endsAfterTakeoff: windowEnd - overlap.end } : null;
+}
+
+/** One sentence on a tight prayer at a connection. */
+function tightText(type, s) {
+  const name = PRAYERS[type].en;
+  const city = esc(cityName(s.airport));
+  const ends =
+    s.tight.endsAfterTakeoff > 0
+      ? `${name} time ends ${fmtDuration(s.tight.endsAfterTakeoff)} after your next flight takes off`
+      : `${name} time ends at ${fmtTime(s.to, s.airport.tz)}, before your next flight`;
+  const left = s.tight.usable >= 5 * MIN ? `about ${fmtDuration(s.tight.usable)}` : 'almost no time';
+  return `Tight in ${city}: ${ends}. After getting off the plane and before boarding, that leaves ${left} — pray as soon as you can after landing.`;
+}
+
 /** Time on the ground at each connection: {index, airport, start, end}. */
 function layovers(plan) {
   return plan.legs.slice(0, -1).map((l, i) => ({ index: i, airport: l.to, start: l.arrive, end: plan.legs[i + 1].depart }));
@@ -180,7 +212,7 @@ function windows(plan) {
       .map((s) => ({ ...s, from: Math.max(s.start, e.time), to: Math.min(s.end, end.time) }))
       .filter((s) => s.to > s.from);
     // A few minutes' overlap is no real chance to pray on the ground, so it isn't offered.
-    const ground = overlaps.filter((s) => s.to - s.from >= 10 * MIN);
+    const ground = overlaps.filter((s) => s.to - s.from >= 10 * MIN).map((s) => ({ ...s, tight: tightness(s, end.time) }));
     out.push({ start: e, end, relation, ground, touchesGround: overlaps.length > 0 });
   });
   return out;
@@ -321,12 +353,14 @@ function endpointItem(kind, plan) {
 }
 
 /** Landing at, and take-off from, a connecting airport. */
-function connectionItems(stop, plan) {
+function connectionItems(stop, plan, wins) {
   const a = stop.airport;
   const next = plan.legs[stop.index + 1];
+  const tight = wins.flatMap((w) => w.ground.filter((g) => g.index === stop.index && g.tight).map((g) => tightText(w.start.type, g)));
   const landing = `<li class="tl endpoint"><span class="node"></span><div class="ev">
     <div class="ep-line"><strong>Landing · ${a.iata}</strong><span>${fmtTime(stop.start, a.tz)} ${fmtDay(stop.start, a.tz)} local</span></div>
-    <div class="callout"><b>Layover in ${esc(cityName(a))} · ${fmtDuration(stop.end - stop.start)}</b>On the ground, prayer times are ${esc(cityName(a))}’s ordinary times.</div></div></li>`;
+    <div class="callout"><b>Layover in ${esc(cityName(a))} · ${fmtDuration(stop.end - stop.start)}</b>On the ground, prayer times are ${esc(cityName(a))}’s ordinary times.</div>
+    ${tight.map((t) => `<div class="callout warn" role="note">${t}</div>`).join('')}</div></li>`;
   const takeoff = `<li class="tl endpoint"><span class="node"></span><div class="ev">
     <div class="ep-line"><strong>Take-off · ${a.iata} → ${next.to.iata}</strong><span>${fmtTime(stop.end, a.tz)} ${fmtDay(stop.end, a.tz)} local</span></div></div></li>`;
   return [
@@ -338,7 +372,8 @@ function connectionItems(stop, plan) {
 /** Everything on the timeline in time order. */
 function timelineItems(plan) {
   const items = plan.inFlight.map((e) => ({ time: e.time, order: 1, html: eventItem(e, plan) }));
-  for (const stop of layovers(plan)) items.push(...connectionItems(stop, plan));
+  const wins = windows(plan);
+  for (const stop of layovers(plan)) items.push(...connectionItems(stop, plan, wins));
   items.sort((a, b) => a.time - b.time || a.order - b.order);
   return [endpointItem('depart', plan), ...items.map((i) => i.html), endpointItem('arrive', plan)].join('');
 }
@@ -560,7 +595,13 @@ function results() {
   const ws = windows(plan);
   const glance = ws.length
     ? `<ul class="prose" style="padding-left:18px;margin:0">${ws
-        .map((w) => `<li><strong>${PRAYERS[w.start.type].en}</strong> — ${relationText(w, plan)}</li>`)
+        .map(
+          (w) =>
+            `<li><strong>${PRAYERS[w.start.type].en}</strong> — ${relationText(w, plan)}${w.ground
+              .filter((g) => g.tight)
+              .map((g) => `<span class="tight">${tightText(w.start.type, g)}</span>`)
+              .join('')}</li>`,
+        )
         .join('')}</ul>`
     : `<p class="prose">No prayer time falls within this ${multi(plan) ? 'journey' : 'flight'}.</p>`;
   const items = timelineItems(plan);
@@ -605,6 +646,9 @@ function buildReminders(plan, now) {
     );
   }
   for (const w of windows(plan)) {
+    for (const g of w.ground.filter((g) => g.tight)) {
+      add(g.start, `Pray ${PRAYERS[w.start.type].en} now in ${cityName(g.airport)}`, tightText(w.start.type, g).replace(/^Tight in [^:]+: /, ''));
+    }
     if (w.relation !== 'inside' && w.relation !== 'before') continue;
     const at = w.end.time - 15 * MIN;
     if (at <= Math.max(w.start.time, plan.track.depart)) continue;
