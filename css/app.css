@@ -165,7 +165,9 @@ button, input, select { font: inherit; color: inherit; }
 .tl:last-child { padding-bottom: 0; }
 .tl .node { position: absolute; left: 4px; top: 6px; width: 16px; height: 16px; border-radius: 50%; background: var(--surface); border: 2px solid var(--muted); }
 .tl.prayer .node { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 3px var(--surface); }
-.tl.boundary .node { border-color: var(--accent); }
+.tl.boundary .node { border-color: var(--muted); width: 10px; height: 10px; left: 7px; top: 8px; }
+.tl.boundary .ep-line strong { font-size: var(--step-0); color: var(--muted); }
+.tl.boundary .ev-ar { font-size: 1rem; color: var(--muted); margin-inline-start: 6px; }
 .tl.endpoint .node { border-radius: 4px; border-color: var(--ink); background: var(--ink); box-shadow: 0 0 0 3px var(--surface); }
 .tl.info .node { width: 10px; height: 10px; left: 7px; top: 8px; border-width: 2px; }
 

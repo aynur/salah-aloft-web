@@ -296,6 +296,20 @@ const NOTE_TEXT = {
   repeat: ['Threshold crossed again', 'Caused by the aircraft’s motion; this is not a new prayer time.'],
 };
 
+/**
+ * Sunrise is not a prayer: it is when Fajr time ends. A short, muted line, so it
+ * isn't mistaken for a prayer time.
+ */
+function sunriseItem(e, plan) {
+  const stop = layoverAt(e, plan);
+  const zones = [...(stop ? [stop] : []), plan.from, plan.to].filter((a, i, all) => all.indexOf(a) === i);
+  const times = zones.map((a) => `${fmtTime(e.time, a.tz)} ${esc(cityName(a))}`).join(' · ');
+  const [, phaseText] = journeyLine(e, plan);
+  return `<li class="tl boundary"><span class="node"></span><div class="ev">
+    <div class="ep-line"><strong>Fajr ends · Sunrise <span class="ev-ar" lang="ar">${PRAYERS.sunrise.ar}</span></strong></div>
+    <p class="note">${times}<br>${phaseText}</p></div></li>`;
+}
+
 function eventItem(e, plan) {
   if (e.note) {
     const [title, text] = NOTE_TEXT[e.note];
@@ -303,16 +317,21 @@ function eventItem(e, plan) {
       <div class="ep-line"><strong style="font-size:var(--step-0)">${title}</strong><span>${fmtTime(e.time, plan.from.tz)} ${esc(cityName(plan.from))} · ${fmtTime(e.time, plan.to.tz)} ${esc(cityName(plan.to))}</span></div>
       <p class="note">${text}</p></div></li>`;
   }
+  if (e.type === 'sunrise') return sunriseItem(e, plan);
   const p = PRAYERS[e.type];
   const chips = [];
-  if (e.type === 'sunrise') chips.push('<span class="chip">Fajr time ends</span>');
+  if (e.type === 'fajr') {
+    // Say how long Fajr lasts here, so the Sunrise entry isn't needed to find its end.
+    const sunrise = plan.events.find((x) => x.type === 'sunrise' && !x.note && x.time > e.time);
+    if (sunrise) chips.push(`<span class="chip">Lasts ${fmtDuration(sunrise.time - e.time)}, until sunrise</span>`);
+  }
   if (e.rule === 'highLatitude') chips.push('<span class="chip warn">Estimated · high-latitude rule</span>');
   if (e.rule === 'interval') chips.push(`<span class="chip">${METHODS[state.settings.method].ishaMinutes} min after Maghrib</span>`);
   const stop = layoverAt(e, plan);
   if (stop) chips.push(`<span class="chip">On the ground · ${esc(stop.iata)}</span>`);
   const [phaseLabel, phaseText] = journeyLine(e, plan);
   const q = eventQibla(e);
-  return `<li class="tl ${e.type === 'sunrise' ? 'boundary' : 'prayer'}"><span class="node"></span><article class="ev">
+  return `<li class="tl prayer"><span class="node"></span><article class="ev">
     <div class="ev-head"><h3 class="ev-name">${p.en}</h3><span class="ev-ar" lang="ar">${p.ar}</span>${chips.join('')}</div>
     ${clocks(e.time, plan, stop)}
     <div class="ev-meta">
@@ -320,9 +339,9 @@ function eventItem(e, plan) {
         <dt>${phaseLabel}</dt><dd>${phaseText}</dd>
         <dt>Position</dt><dd>${esc(where(e.position))}</dd>
         ${stop ? '' : `<dt>Altitude</dt><dd>${feet(e.position.altitudeM)}</dd>`}
-        ${e.type === 'sunrise' ? '' : `<dt>Qibla</dt><dd>${q.text}</dd>`}
+        <dt>Qibla</dt><dd>${q.text}</dd>
       </dl>
-      ${e.type === 'sunrise' ? '' : q.dial}
+      ${q.dial}
     </div>
   </article></li>`;
 }
